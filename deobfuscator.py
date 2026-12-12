@@ -286,45 +286,32 @@ def _format_toks(toks: List[Tuple[str, str]]) -> str:
 
 
 def _split_statements(toks: List[Tuple[str, str]]) -> List[List[Tuple[str, str]]]:
+    atom_end = {'ID', 'NUM', 'STR'}
+    kw_atom_end = {'nil', 'true', 'false'}
     stmts = []
     cur = []
     depth = 0
-    for i, (tp, val) in enumerate(toks):
-        if val in ('(', '{', '['):
-            depth += 1
-        elif val in (')', '}', ']'):
-            depth -= 1
-            cur.append((tp, val))
-            continue
-        if depth == 0 and val == ';':
+    for tk in toks:
+        if tk == ('OP', ';') and depth == 0:
             if cur:
                 stmts.append(cur)
                 cur = []
             continue
         if depth == 0 and cur:
-            if val == '=':
-                cur.append((tp, val))
-                continue
-            prev_tp, prev_val = cur[-1]
-            if prev_val in ('=', ',', '+', '-', '*', '/', '%', '^', '<', '>', '<=', '>=', '==', '~=', '..', '.', ':', '(', '{', '['):
-                cur.append((tp, val))
-                continue
-            if prev_tp == 'KW' and prev_val in ('and', 'or', 'not', 'return', 'local'):
-                cur.append((tp, val))
-                continue
-            if val in ('+', '-', '*', '/', '%', '^', '<', '>', '<=', '>=', '==', '~=', '..', '.', ':', '(', '{', '[', ','):
-                cur.append((tp, val))
-                continue
-            if tp == 'KW' and val in ('and', 'or'):
-                cur.append((tp, val))
-                continue
-            if val == 'not' and cur[-1][1] in ('=', ','):
-                cur.append((tp, val))
-                continue
-            stmts.append(cur)
-            cur = [(tp, val)]
-            continue
-        cur.append((tp, val))
+            prev = cur[-1]
+            prev_is_end = (
+                (prev[0] in atom_end)
+                or (prev[0] == 'OP' and prev[1] in (')', ']', '}'))
+                or (prev[0] == 'KW' and prev[1] in kw_atom_end)
+            )
+            if prev_is_end and tk[0] == 'ID':
+                stmts.append(cur)
+                cur = []
+        cur.append(tk)
+        if tk[0] == 'OP' and tk[1] in '({[':
+            depth += 1
+        elif tk[0] == 'OP' and tk[1] in ')}]':
+            depth -= 1
     if cur:
         stmts.append(cur)
     return stmts
@@ -603,31 +590,68 @@ def deobfuscate_wearedevs(src: str) -> Dict[str, Any]:
                                 pass
                         elif len(rv) == 1 and rv[0][0] == 'ID' and rv[0][1] in var_vals:
                             var_vals[lv] = var_vals[rv[0][1]]
+            def eval_tok_int(tlist):
+                if not tlist:
+                    return None
+                if len(tlist) == 1:
+                    if tlist[0][0] == 'NUM':
+                        try:
+                            return int(float(tlist[0][1]))
+                        except Exception:
+                            return None
+                    if tlist[0][0] == 'ID':
+                        return var_vals.get(tlist[0][1])
+                    return None
+                parts = []
+                for tp, val in tlist:
+                    if tp == 'NUM':
+                        parts.append(val)
+                    elif tp == 'OP' and val in ('+', '-', '*', '/', '%', '^', '(', ')'):
+                        parts.append('**' if val == '^' else val)
+                    elif tp == 'ID' and val in var_vals:
+                        parts.append(str(var_vals[val]))
+                    else:
+                        return None
+                try:
+                    v = eval(''.join(parts), {"__builtins__": None}, {})
+                    if isinstance(v, (int, float)):
+                        return int(v)
+                except Exception:
+                    pass
+                return None
+
             if last_o is None:
                 edges[b_idx] = ('RET', [])
             elif len(last_o) == 4 and last_o[0] == ('ID', 'K') and last_o[1] == ('OP', '[') and last_o[2][0] == 'STR':
                 edges[b_idx] = ('RET', [])
-            elif len(last_o) == 1 and last_o[0][0] == 'NUM':
-                tgt = find_block(int(float(last_o[0][1])))
+            elif (jmp_val := eval_tok_int(last_o)) is not None:
+                tgt = find_block(jmp_val)
                 edges[b_idx] = ('JMP', [tgt] if tgt is not None else [])
             elif ('KW', 'and') in last_o and ('KW', 'or') in last_o:
-                ai = last_o.index(('KW', 'and'))
-                oi = last_o.index(('KW', 'or'))
-                t_tok = last_o[ai + 1:oi]
-                f_tok = last_o[oi + 1:]
-                s1 = int(float(t_tok[0][1])) if len(t_tok) == 1 and t_tok[0][0] == 'NUM' else var_vals.get(t_tok[0][1]) if len(t_tok) == 1 and t_tok[0][0] == 'ID' else None
-                s2 = int(float(f_tok[0][1])) if len(f_tok) == 1 and f_tok[0][0] == 'NUM' else var_vals.get(f_tok[0][1]) if len(f_tok) == 1 and f_tok[0][0] == 'ID' else None
-                if s1 is not None and s2 is not None:
-                    b1, b2 = find_block(s1), find_block(s2)
-                    edges[b_idx] = ('BR', [x for x in (b1, b2) if x is not None], last_o[:ai])
+                oi = len(last_o) - 1 - last_o[::-1].index(('KW', 'or'))
+                ai = None
+                for k_idx in range(oi - 1, -1, -1):
+                    if last_o[k_idx] == ('KW', 'and'):
+                        ai = k_idx
+                        break
+                if ai is not None:
+                    t_tok = last_o[ai + 1:oi]
+                    f_tok = last_o[oi + 1:]
+                    s1 = eval_tok_int(t_tok)
+                    s2 = eval_tok_int(f_tok)
+                    if s1 is not None and s2 is not None:
+                        b1, b2 = find_block(s1), find_block(s2)
+                        edges[b_idx] = ('BR', [x for x in (b1, b2) if x is not None], last_o[:ai])
+                    else:
+                        edges[b_idx] = ('RET', [])
                 else:
                     edges[b_idx] = ('RET', [])
             elif len(last_o) == 3 and last_o[0] == ('ID', state_var) and last_o[1] == ('KW', 'or') and last_o[2][0] == 'ID':
                 v2 = var_vals.get(last_o[2][1])
                 if prev_o and ('KW', 'and') in prev_o:
-                    ai = prev_o.index(('KW', 'and'))
+                    ai = len(prev_o) - 1 - prev_o[::-1].index(('KW', 'and'))
                     t_tok = prev_o[ai + 1:]
-                    s1 = var_vals.get(t_tok[0][1]) if len(t_tok) == 1 and t_tok[0][0] == 'ID' else None
+                    s1 = eval_tok_int(t_tok)
                     if s1 is not None and v2 is not None:
                         b1, b2 = find_block(s1), find_block(v2)
                         edges[b_idx] = ('BR', [x for x in (b1, b2) if x is not None], prev_o[:ai])
@@ -871,19 +895,215 @@ def deobfuscate_wearedevs(src: str) -> Dict[str, Any]:
                 s = re.sub(r"(\b[A-Za-z_]\w*(?:\[[^\]]+\]|\.[A-Za-z_]\w*)*)\['([A-Za-z_]\w*)'\]", r"\1.\2", s)
                 return s
 
+            def is_ident(s: str) -> bool:
+                return bool(re.match(r'^[A-Za-z_]\w*$', s))
+
+            def is_simple_atom(expr: str) -> bool:
+                if expr in ('nil', 'true', 'false'):
+                    return True
+                if re.match(r'^-?\d+(?:\.\d+)?$', expr):
+                    return True
+                if (expr.startswith("'") and expr.endswith("'")) or (expr.startswith('"') and expr.endswith('"')):
+                    return True
+                if is_ident(expr) and expr not in ('O','m','F','s','R','t','T','V','d','p','w','u','q','X','G','z','I','D','k','i','Q','U','E','a','b','P','Z','o','A','v'):
+                    return True
+                return False
+
+            def subst_var(expr: str, var: str, rep: str) -> str:
+                parts = re.split(r"('[^']*'|\"[^\"]*\")", expr)
+                needs_parens = bool(re.search(r'[+\-*/^%<>=~]|\band\b|\bor\b|\bnot\b', rep))
+                rep_wrapped = f"({rep})" if needs_parens else rep
+                for idx in range(0, len(parts), 2):
+                    parts[idx] = re.sub(r'(?<!\.)\b' + re.escape(var) + r'\b', lambda _m: rep_wrapped, parts[idx])
+                return ''.join(parts)
+
             def simplify_blk(b: int):
-                raw = clean_block_stmts(b)
+                raw_stmts = clean_block_stmts(b)
                 ed = edges[b]
                 cond_var = _format_toks(ed[2]) if len(ed) > 2 and ed[2] else None
-                lines = []
-                for sk, data in raw:
-                    if sk == 'RAW':
-                        lines.append(fmt_expr(data))
+                lo_vars = live_out[b]
+
+                seq = []
+                for skind, data in raw_stmts:
+                    if skind == 'RAW':
+                        seq.append(('RAW', data))
+                    elif len(data) == 1:
+                        seq.append(('SET', data[0][0], data[0][1]))
                     else:
-                        lhs_s = ', '.join(fmt_expr(l) for l, _ in data)
-                        rhs_s = ', '.join(fmt_expr(r) for _, r in data)
-                        lines.append(f"{lhs_s} = {rhs_s}")
-                return lines, cond_var
+                        lhs_set = {lv for lv, _ in data}
+                        rhs_all = ' '.join(rv for _, rv in data)
+                        conflict = any(re.search(r'\b' + re.escape(lv) + r'\b', rhs_all) for lv in lhs_set)
+                        if not conflict:
+                            for lv, rv in data:
+                                seq.append(('SET', lv, rv))
+                        else:
+                            seq.append(('MULTI', data))
+
+                stmts = []
+                for item in seq:
+                    if item[0] == 'SET':
+                        lv, rv = item[1], item[2]
+                        m_tset = re.match(r'^([A-Za-z_]\w*)\[(.+)\]$', lv)
+                        if m_tset and m_tset.group(1) != 'y':
+                            stmts.append(('TSET', m_tset.group(1), m_tset.group(2), rv))
+                        else:
+                            stmts.append(('SET', lv, rv))
+                    else:
+                        stmts.append(item)
+
+                for _pass in range(6):
+                    const_env = {}
+                    new_stmts = []
+                    for st in stmts:
+                        if st[0] == 'SET':
+                            lv, rv = st[1], st[2]
+                            for k, v in const_env.items():
+                                rv = subst_var(rv, k, v)
+                            new_stmts.append(('SET', lv, rv))
+                            if '[' not in lv:
+                                if is_simple_atom(rv):
+                                    const_env[lv] = rv
+                                else:
+                                    const_env.pop(lv, None)
+                                for ck in list(const_env.keys()):
+                                    if ck != lv and lv in get_vars(const_env[ck]):
+                                        const_env.pop(ck, None)
+                        elif st[0] == 'TSET':
+                            tbl, key, val = st[1], st[2], st[3]
+                            for k, v in const_env.items():
+                                tbl = subst_var(tbl, k, v)
+                                key = subst_var(key, k, v)
+                                val = subst_var(val, k, v)
+                            new_stmts.append(('TSET', tbl, key, val))
+                        elif st[0] == 'MULTI':
+                            pairs = []
+                            for lv, rv in st[1]:
+                                for k, v in const_env.items():
+                                    rv = subst_var(rv, k, v)
+                                pairs.append((lv, rv))
+                            new_stmts.append(('MULTI', pairs))
+                            for lv, _ in pairs:
+                                const_env.pop(lv, None)
+                        else:
+                            new_stmts.append(st)
+                            const_env.clear()
+                    stmts = new_stmts
+
+                    changed = False
+                    i = 0
+                    out_s = []
+                    while i < len(stmts):
+                        st = stmts[i]
+                        if st[0] == 'SET' and '[' not in st[1] and i + 1 < len(stmts):
+                            lv, rv = st[1], st[2]
+                            later_overwritten = any(
+                                (s2[0] == 'SET' and s2[1] == lv) or (s2[0] == 'MULTI' and any(l == lv for l, _ in s2[1]))
+                                for s2 in stmts[i + 1:]
+                            )
+                            can_drop_lv = (lv not in lo_vars) or later_overwritten
+                            if can_drop_lv:
+                                used_after = False
+                                for s2 in stmts[i + 1:]:
+                                    if s2[0] == 'SET' and s2[1] == lv and lv not in get_vars(s2[2]):
+                                        break
+                                    if s2 is not stmts[i + 1]:
+                                        if s2[0] == 'SET' and (lv in get_vars(s2[2]) or ('[' in s2[1] and lv in get_vars(s2[1]))):
+                                            used_after = True; break
+                                        if s2[0] == 'TSET' and (lv in get_vars(s2[1]) or lv in get_vars(s2[2]) or lv in get_vars(s2[3])):
+                                            used_after = True; break
+                                        if s2[0] == 'MULTI' and any(lv in get_vars(r) for _, r in s2[1]):
+                                            used_after = True; break
+                                        if s2[0] == 'RAW' and lv in get_vars(s2[1]):
+                                            used_after = True; break
+                                if not used_after and not (not later_overwritten and cond_var and lv in get_vars(cond_var)):
+                                    nxt = stmts[i + 1]
+                                    nxt_text = str(nxt)
+                                    has_call = '(' in rv
+                                    n_uses = len(re.findall(r'(?<!\.)\b' + re.escape(lv) + r'\b', nxt_text))
+                                    if (not has_call and n_uses >= 1) or (has_call and n_uses == 1):
+                                        if nxt[0] == 'SET':
+                                            if nxt[1] == lv or '[' not in nxt[1]:
+                                                stmts[i + 1] = ('SET', nxt[1], subst_var(nxt[2], lv, rv))
+                                                changed = True; i += 1; continue
+                                            else:
+                                                stmts[i + 1] = ('SET', subst_var(nxt[1], lv, rv), subst_var(nxt[2], lv, rv))
+                                                changed = True; i += 1; continue
+                                        elif nxt[0] == 'TSET':
+                                            stmts[i + 1] = ('TSET', subst_var(nxt[1], lv, rv), subst_var(nxt[2], lv, rv), subst_var(nxt[3], lv, rv))
+                                            changed = True; i += 1; continue
+                                        elif nxt[0] == 'MULTI':
+                                            stmts[i + 1] = ('MULTI', [(l, subst_var(r, lv, rv)) for l, r in nxt[1]])
+                                            changed = True; i += 1; continue
+                        out_s.append(st)
+                        i += 1
+                    stmts = out_s
+
+                    live = set(lo_vars)
+                    if cond_var:
+                        live |= get_vars(cond_var)
+                    if (ed[0] == 'RET' or not ed[1]) and stmts:
+                        last_st = stmts[-1]
+                        if last_st[0] == 'SET' and '[' not in last_st[1]:
+                            live.add(last_st[1])
+                    kept = []
+                    for st in reversed(stmts):
+                        if st[0] == 'SET' and '[' not in st[1]:
+                            lv, rv = st[1], st[2]
+                            if lv not in live:
+                                if '(' in rv:
+                                    kept.append(('CALL', rv))
+                                changed = True
+                                continue
+                            live.discard(lv)
+                            live |= get_vars(rv)
+                            kept.append(st)
+                        elif st[0] == 'SET':
+                            live |= get_vars(st[1]) | get_vars(st[2])
+                            kept.append(st)
+                        elif st[0] == 'TSET':
+                            live |= get_vars(st[1]) | get_vars(st[2]) | get_vars(st[3])
+                            kept.append(st)
+                        elif st[0] == 'CALL':
+                            live |= get_vars(st[1])
+                            kept.append(st)
+                        elif st[0] == 'MULTI':
+                            for lv, rv in st[1]:
+                                live.discard(lv)
+                            for lv, rv in st[1]:
+                                live |= get_vars(rv)
+                            kept.append(st)
+                        else:
+                            live |= get_vars(st[1])
+                            kept.append(st)
+                    stmts = list(reversed(kept))
+                    if not changed:
+                        break
+
+                out_lines_blk = []
+                for st in stmts:
+                    if st[0] == 'SET':
+                        out_lines_blk.append(f"{fmt_expr(st[1])} = {fmt_expr(st[2])}")
+                    elif st[0] == 'TSET':
+                        key = st[2]
+                        if re.match(r"^'([A-Za-z_]\w*)'$", key):
+                            out_lines_blk.append(f"{fmt_expr(st[1])}.{key[1:-1]} = {fmt_expr(st[3])}")
+                        else:
+                            out_lines_blk.append(f"{fmt_expr(st[1])}[{fmt_expr(key)}] = {fmt_expr(st[3])}")
+                    elif st[0] == 'CALL':
+                        out_lines_blk.append(fmt_expr(st[1]))
+                    elif st[0] == 'MULTI':
+                        out_lines_blk.append(', '.join(l for l, _ in st[1]) + ' = ' + ', '.join(fmt_expr(r) for _, r in st[1]))
+                    else:
+                        out_lines_blk.append(fmt_expr(st[1]))
+
+                cond_expr = cond_var
+                if cond_var and out_lines_blk:
+                    m_last = re.match(r'^' + re.escape(cond_var) + r' = (.+)$', out_lines_blk[-1])
+                    if m_last and cond_var not in lo_vars:
+                        cond_expr = m_last.group(1)
+                        out_lines_blk.pop()
+
+                return out_lines_blk, cond_expr
 
             def struct_region(b, stop_at, ind, active_loops=frozenset()):
                 pad = "    " * ind
